@@ -15,7 +15,6 @@ import {
 } from "./tokenManager.js";
 
 const GRAPHQL_URL = "https://api.github.com/graphql";
-const REST_BASE = "https://api.github.com";
 const MAX_RETRIES = 10;
 
 export interface GraphQLResponse<T> {
@@ -86,47 +85,4 @@ async function graphql<T>(
   return body;
 }
 
-async function restGet<T>(
-  env: Env,
-  path: string,
-  attempt = 0,
-): Promise<T> {
-  if (attempt >= MAX_RETRIES) {
-    throw new Error("Max retries reached for GitHub REST request.");
-  }
-
-  const tokenHealth = pickToken(env);
-
-  const res = await fetch(`${REST_BASE}${path}`, {
-    headers: {
-      Authorization: `token ${tokenHealth.token}`,
-      Accept: "application/vnd.github.cloak-preview",
-      "Content-Type": "application/json",
-    },
-    signal: AbortSignal.timeout(15_000),
-  });
-
-  if (res.status === 401) {
-    const body = await res.json() as { message?: string };
-    const msg = body.message ?? "";
-    if (msg === "Bad credentials" || msg.startsWith("Sorry. Your account was suspended")) {
-      markBad(tokenHealth.token);
-      return restGet<T>(env, path, attempt + 1);
-    }
-  }
-
-  if (res.status === 403 || res.status === 429) {
-    recordResponse(tokenHealth.token, res.headers);
-    return restGet<T>(env, path, attempt + 1);
-  }
-
-  if (!res.ok) {
-    throw new Error(`GitHub REST HTTP error: ${res.status} ${res.statusText}`);
-  }
-
-  recordResponse(tokenHealth.token, res.headers);
-  return res.json() as Promise<T>;
-}
-
-export { graphql, restGet, RateLimitError };
-
+export { graphql, RateLimitError };

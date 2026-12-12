@@ -34,6 +34,11 @@ function errorResponse(message: string): Response {
   });
 }
 
+function parseCommitsYear(raw: string | undefined): number | undefined {
+  const year = parseInt(raw ?? "", 10);
+  return year >= 2008 && year <= new Date().getUTCFullYear() ? year : undefined;
+}
+
 async function handleStats(env: Env, q: Record<string, string>): Promise<Response> {
   const username = q["username"] ?? "";
   if (!username) return errorResponse("Missing ?username= parameter");
@@ -41,6 +46,8 @@ async function handleStats(env: Env, q: Record<string, string>): Promise<Respons
   const theme = parseTheme(q);
   const showFields = (q["show"] ?? "").split(",").map((s) => s.trim()).filter(Boolean) as ShowField[];
   const includeAllCommits = q["include_all_commits"] === "true";
+  const countPrivate = q["count_private"] === "true";
+  const commitsYear = parseCommitsYear(q["commits_year"]);
   const numberFormat = (q["number_format"] as "short" | "long") ?? "short";
   const customTitle = q["custom_title"];
 
@@ -48,10 +55,21 @@ async function handleStats(env: Env, q: Record<string, string>): Promise<Respons
   const includeDiscussions = showFields.includes("discussions_started");
   const includeDiscussionAnswers = showFields.includes("discussions_answered");
 
-  const cacheKey = `stats:v2:${username}:${includeAllCommits ? 1 : 0}${includeMergedPRs ? 1 : 0}${includeDiscussions ? 1 : 0}${includeDiscussionAnswers ? 1 : 0}`;
+  const flags = [
+    countPrivate,
+    includeAllCommits,
+    includeMergedPRs,
+    includeDiscussions,
+    includeDiscussionAnswers,
+  ]
+    .map((flag) => (flag ? 1 : 0))
+    .join("");
+  const cacheKey = `stats:v3:${username}:${commitsYear ?? 0}:${flags}`;
   const { value: data, isStale } = await getOrFetch(env, cacheKey, 4 * 3600, () =>
     fetchStats(env, username, {
       includeAllCommits,
+      countPrivate,
+      commitsYear,
       includeMergedPRs,
       includeDiscussions,
       includeDiscussionAnswers,
@@ -64,7 +82,6 @@ async function handleStats(env: Env, q: Record<string, string>): Promise<Respons
     numberFormat,
     customTitle,
     isStale,
-    includeAllCommits,
     hideRank: q["hide_rank"] === "true",
   });
 

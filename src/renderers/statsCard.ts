@@ -34,10 +34,8 @@ function buildItems(
   data: StatsData,
   showSet: Set<ShowField>,
   fmt: NumberFormat,
-  includeAllCommits: boolean,
 ): StatItem[] {
   const items: StatItem[] = [];
-  const yr = new Date().getUTCFullYear();
 
   items.push({
     id: "stars",
@@ -47,7 +45,7 @@ function buildItems(
   });
   items.push({
     id: "commits",
-    label: includeAllCommits ? "Total Commits" : `Total Commits (${yr})`,
+    label: data.commitsLabel,
     value: formatNumber(data.totalCommits, fmt),
     iconName: "commit",
   });
@@ -122,7 +120,6 @@ export function renderStatsCard(
     numberFormat?: NumberFormat;
     customTitle?: string;
     isStale?: boolean;
-    includeAllCommits?: boolean;
     hideRank?: boolean;
   } = {},
 ): string {
@@ -132,12 +129,11 @@ export function renderStatsCard(
     numberFormat = "short",
     customTitle,
     isStale = false,
-    includeAllCommits = false,
     hideRank = false,
   } = options;
 
   const showSet = new Set<ShowField>(showFields as ShowField[]);
-  const items = buildItems(data, showSet, numberFormat, includeAllCommits);
+  const items = buildItems(data, showSet, numberFormat);
 
   // Geometry mirrors the upstream layout
   const WIDTH = 467;
