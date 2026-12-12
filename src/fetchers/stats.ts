@@ -1,5 +1,5 @@
 import type { Env } from "../types/env.js";
-import { graphql, restGet } from "../lib/githubClient.js";
+import { graphql } from "../lib/githubClient.js";
 import { calculateRank } from "../lib/rank.js";
 
 const STATS_QUERY = `
@@ -8,16 +8,20 @@ const STATS_QUERY = `
     $includeMerged: Boolean!
     $includeDiscussions: Boolean!
     $includeDiscussionAnswers: Boolean!
+    $includeYears: Boolean!
     $startTime: DateTime
+    $endTime: DateTime
   ) {
     user(login: $login) {
       name
       login
-      commits: contributionsCollection(from: $startTime) {
+      commits: contributionsCollection(from: $startTime, to: $endTime) {
         totalCommitContributions
+        restrictedContributionsCount
       }
       reviews: contributionsCollection {
         totalPullRequestReviewContributions
+        contributionYears @include(if: $includeYears)
       }
       repositoriesContributedTo(
         first: 1
@@ -65,6 +69,7 @@ export interface StatsData {
   name: string;
   login: string;
   totalCommits: number;
+  commitsLabel: string;
   totalPRs: number;
   totalPRsMerged: number;
   mergedPRsPercentage: number;
@@ -81,8 +86,8 @@ interface StatsQueryResult {
   user: {
     name: string | null;
     login: string;
-    commits: { totalCommitContributions: number };
-    reviews: { totalPullRequestReviewContributions: number };
+    commits: CommitCounts;
+    reviews: { totalPullRequestReviewContributions: number; contributionYears?: number[] };
     repositoriesContributedTo: { totalCount: number };
     pullRequests: { totalCount: number };
     mergedPullRequests?: { totalCount: number };
@@ -98,8 +103,46 @@ interface StatsQueryResult {
   };
 }
 
-interface SearchCommitsResult {
-  total_count: number;
+interface CommitCounts {
+  totalCommitContributions: number;
+  restrictedContributionsCount: number;
+}
+
+interface YearlyCommitsResult {
+  user: Record<string, CommitCounts>;
+}
+
+const COMMIT_FIELDS = "totalCommitContributions restrictedContributionsCount";
+
+function commitTotal(counts: CommitCounts, countPrivate: boolean): number {
+  return counts.totalCommitContributions + (countPrivate ? counts.restrictedContributionsCount : 0);
+}
+
+// Sum every contribution year, because one collection spans at most a year
+async function fetchLifetimeCommits(
+  env: Env,
+  username: string,
+  years: number[],
+  countPrivate: boolean,
+): Promise<number> {
+  const now = new Date().toISOString();
+  const aliases = years.map((year) => {
+    const to = year === new Date().getUTCFullYear() ? now : `${year}-12-31T23:59:59Z`;
+    return `y${year}: contributionsCollection(from: "${year}-01-01T00:00:00Z", to: "${to}") ` +
+      `{ ${COMMIT_FIELDS} }`;
+  });
+  const res = await graphql<YearlyCommitsResult>(
+    env,
+    `query yearlyCommits($login: String!) { user(login: $login) { ${aliases.join(" ")} } }`,
+    { login: username },
+  );
+  if (res.errors?.length) throw new Error(res.errors[0]!.message);
+  return Object.values(res.data.user).reduce((sum, c) => sum + commitTotal(c, countPrivate), 0);
+}
+
+function commitsLabel(includeAllCommits: boolean, commitsYear?: number): string {
+  if (includeAllCommits) return "Total Commits";
+  return commitsYear ? `Commits (${commitsYear})` : "Commits (last year)";
 }
 
 export async function fetchStats(
@@ -111,6 +154,7 @@ export async function fetchStats(
     includeMergedPRs?: boolean;
     includeDiscussions?: boolean;
     includeDiscussionAnswers?: boolean;
+    countPrivate?: boolean;
     commitsYear?: number;
   } = {},
 ): Promise<StatsData> {
@@ -120,17 +164,21 @@ export async function fetchStats(
     includeMergedPRs = false,
     includeDiscussions = false,
     includeDiscussionAnswers = false,
+    countPrivate = false,
     commitsYear,
   } = options;
 
-  const startTime = commitsYear ? `${commitsYear}-01-01T00:00:00Z` : undefined;
+  const startTime = commitsYear ? `${commitsYear}-01-01T00:00:00Z` : null;
+  const endTime = commitsYear ? `${commitsYear}-12-31T23:59:59Z` : null;
 
   const res = await graphql<StatsQueryResult>(env, STATS_QUERY, {
     login: username,
     includeMerged: includeMergedPRs,
     includeDiscussions,
     includeDiscussionAnswers,
-    startTime: startTime ?? null,
+    includeYears: includeAllCommits,
+    startTime,
+    endTime,
   });
 
   if (res.errors?.length) {
@@ -143,38 +191,9 @@ export async function fetchStats(
 
   const user = res.data.user;
 
-  let totalCommits = user.commits.totalCommitContributions;
-  if (includeAllCommits) {
-    // The REST search/commits count is authoritative when include_all_commits=true,
-    // but search has a strict 30/min rate limit. Cache the result independently
-    // (it changes slowly) and fall back to the cached value on rate-limit failure.
-    const restCacheKey = `commits:rest:${username}`;
-    let restCount: number | null = null;
-    try {
-      const result = await restGet<SearchCommitsResult>(
-        env,
-        `/search/commits?q=author:${encodeURIComponent(username)}`,
-      );
-      restCount = result.total_count;
-      // Cache for 7 days; commit history changes slowly enough.
-      try {
-        await env.CACHE_KV.put(restCacheKey, String(restCount), {
-          expirationTtl: 7 * 24 * 3600,
-        });
-      } catch {
-        // KV write failure is non-fatal.
-      }
-    } catch {
-      const cached = await env.CACHE_KV.get(restCacheKey);
-      if (cached !== null) {
-        restCount = parseInt(cached, 10);
-      }
-    }
-    if (restCount !== null && Number.isFinite(restCount) && restCount > 0) {
-      totalCommits = restCount;
-    }
-    // Otherwise: silently keep the GraphQL last-year count rather than 500-ing.
-  }
+  const totalCommits = includeAllCommits
+    ? await fetchLifetimeCommits(env, username, user.reviews.contributionYears ?? [], countPrivate)
+    : commitTotal(user.commits, countPrivate);
 
   const excludeEnv = typeof env.EXCLUDE_REPO === "string"
     ? env.EXCLUDE_REPO.split(",").map((s) => s.trim()).filter(Boolean)
@@ -192,6 +211,7 @@ export async function fetchStats(
     name: user.name ?? user.login,
     login: user.login,
     totalCommits,
+    commitsLabel: commitsLabel(includeAllCommits, commitsYear),
     totalPRs,
     totalPRsMerged,
     mergedPRsPercentage: totalPRs > 0 ? (totalPRsMerged / totalPRs) * 100 : 0,
